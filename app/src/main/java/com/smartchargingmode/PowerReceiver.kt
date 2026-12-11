@@ -1,6 +1,9 @@
 package com.smartchargingmode
 
 import android.app.Notification
+import android.app.KeyguardManager
+import android.os.PowerManager
+import android.provider.Settings
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -59,9 +62,10 @@ class ChargingMonitorService : Service() {
     }
 
     private fun open(plugged: Boolean): PendingIntent {
-        val intent = Intent(this, MainActivity::class.java)
-            .putExtra("charging_dashboard", plugged)
-            .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        val intent = if (plugged) Intent(this, ChargingScreenActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        else Intent(this, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         return PendingIntent.getActivity(this, if (plugged) 17 else 18, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
     }
 
@@ -88,7 +92,9 @@ class ChargingMonitorService : Service() {
             if (next != old) prefs.edit().putFloat("min", next.low!!).putFloat("max", next.high!!).apply()
         }
         if (lastPlugged != plugged) {
+            val newlyConnected = lastPlugged == false && plugged
             lastPlugged = plugged
+            if (newlyConnected) launchLockScreenIfAllowed()
             try {
                 manager.notify(MONITOR_ID, notification(plugged))
                 if (plugged) {
@@ -100,6 +106,18 @@ class ChargingMonitorService : Service() {
                 } else manager.cancel(CHARGE_ID)
             } catch (_: SecurityException) { /* Notifications may be disabled. */ }
         }
+    }
+
+    private fun launchLockScreenIfAllowed() {
+        val prefs = getSharedPreferences("dashboard", MODE_PRIVATE)
+        if (!prefs.getBoolean("autoLockScreen", false) || !Settings.canDrawOverlays(this)) return
+        val locked = getSystemService(KeyguardManager::class.java).isKeyguardLocked
+        val interactive = getSystemService(PowerManager::class.java).isInteractive
+        if (!locked && interactive) return // Never interrupt active use of an unlocked phone.
+        try {
+            startActivity(Intent(this, ChargingScreenActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP))
+        } catch (_: RuntimeException) { /* Notification remains the fallback if OEM blocks launch. */ }
     }
 
     override fun onDestroy() {
