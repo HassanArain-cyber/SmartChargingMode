@@ -29,4 +29,11 @@ class BatteryMathTest {
         assertEquals(range, range.record(null).record(Float.NaN))
         assertEquals(TemperatureRange(30f, 30f), TemperatureRange(null, null).record(30f))
     }
+    @Test fun activeCurrentUsesAverageWhenInstantUnavailable() {
+        assertEquals(CurrentReading(1.5), chooseCurrent(1500000, 2000000, true))
+        assertEquals(CurrentReading(2.0, true), chooseCurrent(0, 2000000, true))
+        assertEquals(CurrentReading(-0.8, true), chooseCurrent(Int.MIN_VALUE, -800000, true))
+        assertEquals(CurrentReading(null), chooseCurrent(0, 0, true))
+        assertEquals(CurrentReading(0.0), chooseCurrent(0, 0, false))
+    }
 }
