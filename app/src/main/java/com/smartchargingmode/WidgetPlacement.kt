@@ -20,16 +20,16 @@ internal data class WidgetPlacement(
 
 internal fun parsePlacement(raw: String?, fallback: WidgetPlacement): WidgetPlacement {
     val parts = raw?.split(",")?.mapNotNull { it.toFloatOrNull() }
-    if (parts?.size != 4 || parts.any { !it.isFinite() }) return fallback
+    if (parts == null || parts.size != 4 || parts.any { !it.isFinite() }) return fallback
     return WidgetPlacement(parts[0], parts[1], parts[2], parts[3]).sanitized()
 }
 
 internal fun defaultPlacement(name: String): WidgetPlacement = when (name) {
     BATTERY_WIDGET -> WidgetPlacement(0f, 0f, 1f)
-    "Temperature" -> WidgetPlacement(0f, .24f, 1f)
-    "Voltage" -> WidgetPlacement(0f, .45f, .48f)
-    "Current" -> WidgetPlacement(1f, .45f, .48f)
-    "Estimated power" -> WidgetPlacement(0f, .65f, .48f)
-    "Status" -> WidgetPlacement(1f, .65f, .48f)
+    "Temperature" -> WidgetPlacement(0f, .28f, 1f)
+    "Voltage" -> WidgetPlacement(0f, .50f, .48f)
+    "Current" -> WidgetPlacement(1f, .50f, .48f)
+    "Estimated power" -> WidgetPlacement(0f, .72f, .48f)
+    "Status" -> WidgetPlacement(1f, .72f, .48f)
     else -> WidgetPlacement(0f, 1f, 1f)
 }
