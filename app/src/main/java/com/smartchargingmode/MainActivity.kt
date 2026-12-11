@@ -111,6 +111,21 @@ private fun App(openCharging: Boolean, foreground: Boolean, onLaunchConsumed: ()
     var duration by remember { mutableIntStateOf(prefs.getInt("duration", 30)) }
     var order by remember { mutableStateOf(prefs.getString("order", null)?.split('|')?.takeIf { it.size == widgets.size && it.toSet() == widgets.toSet() } ?: widgets) }
     var visible by remember { mutableStateOf(widgets.associateWith { prefs.getBoolean("show_$it", true) }) }
+    var freeLayout by remember { mutableStateOf(prefs.getBoolean("freeLayout", false)) }
+    var showBattery by remember { mutableStateOf(prefs.getBoolean("showBattery", true)) }
+    var widgetOpacity by remember { mutableFloatStateOf(prefs.getFloat("widgetOpacity", .55f).coerceIn(.15f, .95f)) }
+    var placements by remember {
+        mutableStateOf(dashboardWidgetNames.associateWith { name ->
+            parsePlacement(prefs.getString("placement_$name", null), defaultPlacement(name))
+        })
+    }
+    var selectedWidget by remember { mutableStateOf(BATTERY_WIDGET) }
+    var editingLayout by remember { mutableStateOf(false) }
+    fun changePlacement(name: String, placement: WidgetPlacement) {
+        val next = placement.sanitized()
+        placements = placements + (name to next)
+        prefs.edit().putString("placement_$name", next.encode()).apply()
+    }
     var wallpaperVersion by remember { mutableIntStateOf(0) }
     val imageFile = remember { File(context.filesDir, "wallpaper") }
     val image = remember(wallpaperVersion) { decodeWallpaper(imageFile)?.asImageBitmap() }
@@ -172,6 +187,17 @@ private fun App(openCharging: Boolean, foreground: Boolean, onLaunchConsumed: ()
         }
         wasPlugged = reading.plugged
     }
+    val widgetValues = dashboardWidgetNames.associateWith { name ->
+        when (name) {
+            BATTERY_WIDGET -> reading.percent?.let { "$it%" } ?: "Unavailable"
+            "Temperature" -> "${reading.temp?.let { format(it.toDouble()) + " °C" } ?: "Unavailable"}\nLow ${minimum?.let { format(it.toDouble()) + " °C" } ?: "—"}  ·  High ${maximum?.let { format(it.toDouble()) + " °C" } ?: "—"}"
+                            "Voltage" -> reading.voltage?.let { "${format(it, 2)} V" } ?: "Unavailable"
+                            "Current" -> reading.current?.let { "${format(it * 1000, 0)} mA" } ?: "Unavailable"
+                            "Estimated power" -> batteryWatts(reading.voltage, reading.current)?.let { "${format(it, 2)} W · battery-side estimate" } ?: "Unavailable"
+                            "Status" -> reading.status
+                            else -> displayInfo(context)
+        }
+    }
     MaterialTheme(colorScheme = darkColorScheme(primary = mint, background = Color(0xFF101626), surface = panel)) {
         Box(Modifier.fillMaxSize().background(if (dashboard) Color(backgrounds[bg]) else Color(0xFF101626))) {
             if (dashboard && image != null) {
@@ -209,7 +235,41 @@ private fun App(openCharging: Boolean, foreground: Boolean, onLaunchConsumed: ()
                             Text(label)
                         }
                     }
-                    Text("Widgets · toggle visibility and reorder", fontWeight = FontWeight.Bold)
+                    Text("Dashboard layout", fontWeight = FontWeight.Bold)
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(if (freeLayout) "Free placement" else "Stacked list", Modifier.weight(1f))
+                        Switch(checked = freeLayout, onCheckedChange = {
+                            freeLayout = it; prefs.edit().putBoolean("freeLayout", it).apply()
+                            if (!it) editingLayout = false
+                        })
+                    }
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text("Show battery percentage", Modifier.weight(1f))
+                        Switch(checked = showBattery, onCheckedChange = { showBattery = it; prefs.edit().putBoolean("showBattery", it).apply() })
+                    }
+                    if (freeLayout) {
+                        Text("Widget background opacity")
+                        Slider(value = widgetOpacity, onValueChange = { widgetOpacity = it; prefs.edit().putFloat("widgetOpacity", it).apply() }, valueRange = .15f..0.95f)
+                        OutlinedButton(onClick = { editingLayout = !editingLayout }, modifier = Modifier.fillMaxWidth()) {
+                            Text(if (editingLayout) "Close layout editor" else "Edit widget positions and sizes")
+                        }
+                        if (editingLayout) {
+                            PlacementControls(dashboardWidgetNames, selectedWidget, placements.getValue(selectedWidget),
+                                onSelect = { selectedWidget = it },
+                                onChange = { changePlacement(selectedWidget, it) },
+                                onReset = {
+                                    placements = dashboardWidgetNames.associateWith { defaultPlacement(it) }
+                                    val edit = prefs.edit()
+                                    dashboardWidgetNames.forEach { edit.remove("placement_$it") }
+                                    edit.apply()
+                                })
+                            Text("Preview includes all widgets. Hidden widgets are omitted on the charging dashboard.", fontSize = 12.sp)
+                            FreeWidgetCanvas(dashboardWidgetNames, widgetValues, placements,
+                                Color(foregrounds[fg]), mint, Color(backgrounds[bg]), widgetOpacity,
+                                editing = true, selected = selectedWidget, onSelect = { selectedWidget = it }, onChange = ::changePlacement)
+                        }
+                    }
+                    Text(if (freeLayout) "Widget visibility" else "Widgets · toggle visibility and reorder", fontWeight = FontWeight.Bold)
                     order.forEachIndexed { index, name ->
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                             Switch(checked = visible[name] == true, onCheckedChange = { visible = visible + (name to it); prefs.edit().putBoolean("show_$name", it).apply() })
@@ -222,7 +282,11 @@ private fun App(openCharging: Boolean, foreground: Boolean, onLaunchConsumed: ()
                     Text("History is recorded while this app is open or background monitoring is running. Reset starts a new history.", color = ink.copy(alpha = .65f), fontSize = 12.sp)
                 } else {
                     Spacer(Modifier.height(8.dp))
-                    Surface(color = if (dashboard) Color.Black.copy(alpha = .30f) else panel, shape = RoundedCornerShape(28.dp), modifier = Modifier.fillMaxWidth()) {
+                    if (dashboard && freeLayout) {
+                        val names = dashboardWidgetNames.filter { if (it == BATTERY_WIDGET) showBattery else visible[it] == true }
+                        FreeWidgetCanvas(names, widgetValues, placements, textColor, mint, Color.Transparent, widgetOpacity)
+                    } else {
+                    if (!dashboard || showBattery) Surface(color = if (dashboard) Color.Black.copy(alpha = .30f) else panel, shape = RoundedCornerShape(28.dp), modifier = Modifier.fillMaxWidth()) {
                         Column(Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                             Text(reading.status.uppercase(), color = mint, fontSize = 12.sp, letterSpacing = 2.sp)
                             Text(reading.percent?.let { "$it%" } ?: "—", color = textColor, fontSize = (72 * if (dashboard) batterySize else 1f).sp, fontWeight = FontWeight.Light)
@@ -230,14 +294,7 @@ private fun App(openCharging: Boolean, foreground: Boolean, onLaunchConsumed: ()
                         }
                     }
                     (if (dashboard) order.filter { visible[it] == true } else widgets).forEach { name ->
-                        val value = when (name) {
-                            "Temperature" -> "${reading.temp?.let { format(it.toDouble()) + " °C" } ?: "Unavailable"}\nLow ${minimum?.let { format(it.toDouble()) + " °C" } ?: "—"}  ·  High ${maximum?.let { format(it.toDouble()) + " °C" } ?: "—"}"
-                            "Voltage" -> reading.voltage?.let { "${format(it, 2)} V" } ?: "Unavailable"
-                            "Current" -> reading.current?.let { "${format(it * 1000, 0)} mA" } ?: "Unavailable"
-                            "Estimated power" -> batteryWatts(reading.voltage, reading.current)?.let { "${format(it, 2)} W · battery-side estimate" } ?: "Unavailable"
-                            "Status" -> reading.status
-                            else -> displayInfo(context)
-                        }
+                        val value = widgetValues[name] ?: "Unavailable"
                         Surface(color = if (dashboard) Color.Black.copy(alpha = .38f) else panel, shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
                             Column(Modifier.padding(18.dp)) {
                                 Text(name.uppercase(), color = mint, fontSize = 11.sp, letterSpacing = 1.2.sp)
@@ -245,6 +302,7 @@ private fun App(openCharging: Boolean, foreground: Boolean, onLaunchConsumed: ()
                                 Text(value, color = textColor, fontSize = (17 * if (dashboard) size else 1f).sp, lineHeight = (23 * if (dashboard) size else 1f).sp)
                             }
                         }
+                    }
                     }
                     Button(onClick = { dashboard = !dashboard; fromNotification = false }, modifier = Modifier.fillMaxWidth()) { Text(if (dashboard) "Return to overview" else "Open charging dashboard") }
                     if (!dashboard) {
