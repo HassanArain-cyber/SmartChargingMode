@@ -20,10 +20,16 @@ Android 10+ restricts background activity launches. Tap the charging notificatio
 
 The screen-awake setting is active only in the charging dashboard while connected. After the selected time (30 seconds, 50 seconds, 1, 2, or 3 minutes), the app releases its keep-awake flag and Android's normal timeout applies. **Never** keeps that flag while the charging dashboard is visible and connected. Unplugging, opening settings, or leaving the foreground releases it; the app never forces the display off.
 
+## Advanced dashboard customization (v1.2)
+
+In **Customize**, enable **Free placement**, then select **Edit widget positions and sizes**. Select a widget from the menu or tap its card; use the width, horizontal/vertical position and individual text-size sliders, or press and hold the card and drag it. A full-width widget has no horizontal travel until its width is reduced. The preview includes all widgets; visibility switches control which appear on the actual dashboard. Widget opacity, layout, visibility and normalized coordinates are saved locally. Reset all positions and sizes restores the default arrangement; switch back to the stacked list at any time.
+
+The free layout uses a 720-dp scrollable canvas with normalized coordinates so positions adapt to display width. Widgets may intentionally overlap; the editor brings the selected widget to the front. The individual size controls apply to free placement; the original global size controls apply to the stacked list. The battery overview always shows all readings.
+
 ## Measurements and limitations
 
 Battery percentage, temperature, status and voltage come from Android's battery broadcast. Current is the signed `BATTERY_PROPERTY_CURRENT_NOW`, converted from microamps to mA; positive/negative is normally charging/discharging, though OEM conventions and accuracy vary. Zero is a valid measurement; the Android unsupported-value sentinel is displayed as unavailable. Estimated battery-side power is the magnitude of voltage × current and can describe charging or discharging; it is not USB input power or a charger rating. Hardware may omit or misreport readings. Display resolution and logical density are Android metrics; the physical diagonal is only an approximation based on the device-reported x/y DPI, which some manufacturers report inaccurately. No measurement is hardcoded for a particular phone.
 
 ## Tests
 
-The GitHub Actions workflow runs JVM unit tests for battery percentage, unit conversion, power, unavailable readings, and temperature extrema, and verifies the APK signature. Device behavior still needs testing on the OnePlus 10 Pro: enable monitoring, background the app, connect/disconnect power, tap the notification, verify timer expiry and wallpaper persistence, then stop monitoring. No physical-device or emulator test is claimed.
+The GitHub Actions workflow runs JVM unit tests for battery percentage, unit conversion, power, unavailable readings, temperature extrema, layout persistence and drag bounds, and verifies the APK signature. Device behavior still needs testing on the OnePlus 10 Pro: enable monitoring, background the app, connect/disconnect power, tap the notification, verify timer expiry and wallpaper persistence, then stop monitoring. No physical-device or emulator test is claimed.
