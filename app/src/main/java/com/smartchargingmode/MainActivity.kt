@@ -19,7 +19,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.ScrollState
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -49,7 +50,7 @@ private val widgets = listOf("Temperature", "Voltage", "Current", "Estimated pow
 private fun format(v: Double, digits: Int = 1) = String.format(Locale.US, "%.${digits}f", v)
 
 private data class Reading(val percent: Int? = null, val temp: Float? = null, val voltage: Double? = null,
-                           val current: Double? = null, val status: String = "Unknown", val plugged: Boolean = false)
+                           val current: Double? = null, val status: String = "Unknown", val plugged: Boolean = false, val averageCurrent: Boolean = false)
 
 private fun readBattery(context: Context): Reading {
     val i = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) ?: return Reading()
@@ -59,8 +60,7 @@ private fun readBattery(context: Context): Reading {
     val mv = i.getIntExtra(BatteryManager.EXTRA_VOLTAGE, -1)
     val bm = context.getSystemService(BatteryManager::class.java)
     val microamps = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
-    // Android reports microamps; Int.MIN_VALUE indicates an unsupported property for modern target SDKs.
-    val amps = batteryAmps(microamps)
+    val averageMicroamps = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_AVERAGE)
     val status = when (i.getIntExtra(BatteryManager.EXTRA_STATUS, -1)) {
         BatteryManager.BATTERY_STATUS_CHARGING -> "Charging"
         BatteryManager.BATTERY_STATUS_DISCHARGING -> "Discharging"
@@ -68,8 +68,9 @@ private fun readBattery(context: Context): Reading {
         BatteryManager.BATTERY_STATUS_NOT_CHARGING -> "Not charging"
         else -> "Unknown"
     }
+    val current = chooseCurrent(microamps, averageMicroamps, status == "Charging" || status == "Discharging")
     return Reading(batteryPercent(level, scale), temp,
-        batteryVolts(mv), amps, status, i.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0)
+        batteryVolts(mv), current.amps, status, i.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0, current.average)
 }
 
 class MainActivity : ComponentActivity() {
@@ -187,13 +188,18 @@ private fun App(openCharging: Boolean, foreground: Boolean, onLaunchConsumed: ()
         }
         wasPlugged = reading.plugged
     }
+    DisposableEffect(dashboard, fromNotification, settings, reading.plugged) {
+        if (Build.VERSION.SDK_INT >= 27) activity.setShowWhenLocked(dashboard && fromNotification && !settings && reading.plugged)
+        onDispose { if (Build.VERSION.SDK_INT >= 27) activity.setShowWhenLocked(false) }
+    }
+    val scroll = remember(dashboard, settings) { ScrollState(0) }
     val widgetValues = dashboardWidgetNames.associateWith { name ->
         when (name) {
             BATTERY_WIDGET -> reading.percent?.let { "$it%" } ?: "Unavailable"
             "Temperature" -> "${reading.temp?.let { format(it.toDouble()) + " °C" } ?: "Unavailable"}\nLow ${minimum?.let { format(it.toDouble()) + " °C" } ?: "—"}  ·  High ${maximum?.let { format(it.toDouble()) + " °C" } ?: "—"}"
                             "Voltage" -> reading.voltage?.let { "${format(it, 2)} V" } ?: "Unavailable"
-                            "Current" -> reading.current?.let { "${format(it * 1000, 0)} mA" } ?: "Unavailable"
-                            "Estimated power" -> batteryWatts(reading.voltage, reading.current)?.let { "${format(it, 2)} W · battery-side estimate" } ?: "Unavailable"
+                            "Current" -> reading.current?.let { "${format(it * 1000, 0)} mA" + if (reading.averageCurrent) " · average" else "" } ?: "Unavailable"
+                            "Estimated power" -> batteryWatts(reading.voltage, reading.current)?.let { "${format(it, 2)} W · battery-side estimate" + if (reading.averageCurrent) " · average" else "" } ?: "Unavailable"
                             "Status" -> reading.status
                             else -> displayInfo(context)
         }
@@ -204,12 +210,13 @@ private fun App(openCharging: Boolean, foreground: Boolean, onLaunchConsumed: ()
                 Image(image, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
                 Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .48f)))
             }
+            if (!dashboard || image == null) Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color(if (dashboard) backgrounds[bg] else 0xFF101626), Color(0xFF080D15)))))
             val textColor = if (dashboard) Color(foregrounds[fg]) else ink
-            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).statusBarsPadding().navigationBarsPadding().padding(horizontal = 22.dp, vertical = 20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().verticalScroll(scroll).padding(horizontal = 18.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Column {
+                    Column(Modifier.weight(1f)) {
                         Text(if (dashboard) "CHARGING MODE" else "SMART CHARGING", color = mint, fontSize = 12.sp, letterSpacing = 2.sp, fontWeight = FontWeight.Bold)
-                        Text(if (settings) "Personalize" else if (dashboard) "Your charging space" else "Battery overview", color = textColor, fontSize = 25.sp, fontWeight = FontWeight.SemiBold)
+                        Text(if (settings) "Personalize" else if (dashboard) "Charging station" else "Battery overview", color = textColor, fontSize = 25.sp, fontWeight = FontWeight.SemiBold)
                     }
                     TextButton(onClick = { settings = !settings }) { Text(if (settings) "Done" else "Customize") }
                 }
@@ -237,7 +244,7 @@ private fun App(openCharging: Boolean, foreground: Boolean, onLaunchConsumed: ()
                     }
                     Text("Dashboard layout", fontWeight = FontWeight.Bold)
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text(if (freeLayout) "Free placement" else "Stacked list", Modifier.weight(1f))
+                        Text(if (freeLayout) "Free placement" else "Compact dashboard", Modifier.weight(1f))
                         Switch(checked = freeLayout, onCheckedChange = {
                             freeLayout = it; prefs.edit().putBoolean("freeLayout", it).apply()
                             if (!it) editingLayout = false
@@ -286,23 +293,11 @@ private fun App(openCharging: Boolean, foreground: Boolean, onLaunchConsumed: ()
                         val names = dashboardWidgetNames.filter { if (it == BATTERY_WIDGET) showBattery else visible[it] == true }
                         FreeWidgetCanvas(names, widgetValues, placements, textColor, mint, Color.Transparent, widgetOpacity)
                     } else {
-                    if (!dashboard || showBattery) Surface(color = if (dashboard) Color.Black.copy(alpha = .30f) else panel, shape = RoundedCornerShape(28.dp), modifier = Modifier.fillMaxWidth()) {
-                        Column(Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(reading.status.uppercase(), color = mint, fontSize = 12.sp, letterSpacing = 2.sp)
-                            Text(reading.percent?.let { "$it%" } ?: "—", color = textColor, fontSize = (72 * if (dashboard) batterySize else 1f).sp, fontWeight = FontWeight.Light)
-                            Text(if (reading.plugged) "Connected to power" else "On battery", color = textColor.copy(alpha = .75f))
-                        }
-                    }
-                    (if (dashboard) order.filter { visible[it] == true } else widgets).forEach { name ->
-                        val value = widgetValues[name] ?: "Unavailable"
-                        Surface(color = if (dashboard) Color.Black.copy(alpha = .38f) else panel, shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
-                            Column(Modifier.padding(18.dp)) {
-                                Text(name.uppercase(), color = mint, fontSize = 11.sp, letterSpacing = 1.2.sp)
-                                Spacer(Modifier.height(5.dp))
-                                Text(value, color = textColor, fontSize = (17 * if (dashboard) size else 1f).sp, lineHeight = (23 * if (dashboard) size else 1f).sp)
-                            }
-                        }
-                    }
+                        PremiumDashboard(reading.percent, reading.status, reading.plugged,
+                            if (dashboard) order.filter { visible[it] == true } else widgets,
+                            widgetValues, !dashboard || showBattery, textColor, mint,
+                            if (dashboard) batterySize else 1f, if (dashboard) size else 1f,
+                            if (dashboard) widgetOpacity else .40f)
                     }
                     Button(onClick = { dashboard = !dashboard; fromNotification = false }, modifier = Modifier.fillMaxWidth()) { Text(if (dashboard) "Return to overview" else "Open charging dashboard") }
                     if (!dashboard) {
@@ -324,6 +319,7 @@ private fun App(openCharging: Boolean, foreground: Boolean, onLaunchConsumed: ()
                         }
                         Text(if (monitoring) "Monitoring is active until stopped. Allow notifications for charging alerts." else "Optional: monitor temperature and charger connections when the app is closed. Uses an ongoing notification.", color = ink.copy(alpha = .7f), fontSize = 12.sp)
                     }
+                    if (reading.current == null) Text("Current sensor unavailable or reporting zero during active charging/discharging. Power cannot be estimated.", color = textColor.copy(alpha = .7f), fontSize = 12.sp)
                     Text("Power is an estimate at the battery, not USB input. Measurements depend on your device.", color = textColor.copy(alpha = .65f), fontSize = 12.sp)
                 }
             }
