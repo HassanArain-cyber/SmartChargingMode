@@ -10,6 +10,8 @@ import android.graphics.BitmapFactory
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
+import android.net.Uri
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -43,16 +45,16 @@ import kotlin.math.sqrt
 private val ink = Color(0xFFEAF2FF)
 private val mint = Color(0xFF83F1C6)
 private val panel = Color(0xDD202C3B)
-private val backgrounds = listOf(0xFF101626, 0xFF163D39, 0xFF302442, 0xFF3A2930)
-private val foregrounds = listOf(0xFFEAF2FF, 0xFF83F1C6, 0xFFFFD89A, 0xFFFFBAD0)
+internal val backgrounds = listOf(0xFF101626, 0xFF163D39, 0xFF302442, 0xFF3A2930)
+internal val foregrounds = listOf(0xFFEAF2FF, 0xFF83F1C6, 0xFFFFD89A, 0xFFFFBAD0)
 private val durations = listOf("30 seconds" to 30, "50 seconds" to 50, "1 minute" to 60, "2 minutes" to 120, "3 minutes" to 180, "Never" to -1)
-private val widgets = listOf("Temperature", "Voltage", "Current", "Estimated power", "Status", "Display")
-private fun format(v: Double, digits: Int = 1) = String.format(Locale.US, "%.${digits}f", v)
+internal val widgets = listOf("Temperature", "Voltage", "Current", "Estimated power", "Status", "Display")
+internal fun format(v: Double, digits: Int = 1) = String.format(Locale.US, "%.${digits}f", v)
 
-private data class Reading(val percent: Int? = null, val temp: Float? = null, val voltage: Double? = null,
+internal data class Reading(val percent: Int? = null, val temp: Float? = null, val voltage: Double? = null,
                            val current: Double? = null, val status: String = "Unknown", val plugged: Boolean = false, val averageCurrent: Boolean = false)
 
-private fun readBattery(context: Context): Reading {
+internal fun readBattery(context: Context): Reading {
     val i = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) ?: return Reading()
     val level = i.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
     val scale = i.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
@@ -101,6 +103,19 @@ private fun App(openCharging: Boolean, foreground: Boolean, onLaunchConsumed: ()
     var dashboard by remember { mutableStateOf(false) }
     var fromNotification by remember { mutableStateOf(false) }
     var settings by remember { mutableStateOf(false) }
+    var autoLockScreen by remember { mutableStateOf(prefs.getBoolean("autoLockScreen", false)) }
+    var overlayGranted by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
+    LaunchedEffect(foreground) { if (foreground) overlayGranted = Settings.canDrawOverlays(context) }
+    val overlaySettings = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        overlayGranted = Settings.canDrawOverlays(context)
+    }
+    fun requestOverlayPermission() {
+        try {
+            overlaySettings.launch(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + context.packageName)))
+        } catch (_: RuntimeException) {
+            android.widget.Toast.makeText(context, "Open Settings > Display over other apps and select SmartChargingMode", android.widget.Toast.LENGTH_LONG).show()
+        }
+    }
     val monitoring by ChargingMonitorService.running
     BackHandler(enabled = settings || dashboard) {
         if (settings) settings = false else { dashboard = false; fromNotification = false }
@@ -204,7 +219,8 @@ private fun App(openCharging: Boolean, foreground: Boolean, onLaunchConsumed: ()
                             else -> displayInfo(context)
         }
     }
-    MaterialTheme(colorScheme = darkColorScheme(primary = mint, background = Color(0xFF101626), surface = panel)) {
+    MaterialTheme(colorScheme = darkColorScheme(primary = mint, onPrimary = Color(0xFF082B23), background = Color(0xFF101626), onBackground = ink, surface = panel, onSurface = ink, onSurfaceVariant = Color(0xFFC3CDD9))) {
+        CompositionLocalProvider(LocalContentColor provides ink) {
         Box(Modifier.fillMaxSize().background(if (dashboard) Color(backgrounds[bg]) else Color(0xFF101626))) {
             if (dashboard && image != null) {
                 Image(image, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
@@ -222,6 +238,22 @@ private fun App(openCharging: Boolean, foreground: Boolean, onLaunchConsumed: ()
                 }
                 if (settings) {
                     Text("Make the charging screen yours", color = ink.copy(alpha = .7f))
+                    Surface(shape = RoundedCornerShape(18.dp), color = Color(0xFF202C3B), modifier = Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("Automatic lock-screen charging", Modifier.weight(1f), fontWeight = FontWeight.Bold)
+                                Switch(checked = autoLockScreen, onCheckedChange = {
+                                    autoLockScreen = it
+                                    prefs.edit().putBoolean("autoLockScreen", it).apply()
+                                    if (it && !overlayGranted) requestOverlayPermission()
+                                })
+                            }
+                            Text("Show the charging screen automatically when you connect power with the phone locked or asleep. Requires background monitoring and Android's display-over-other-apps permission. Does not unlock your phone.", color = ink.copy(alpha = .8f), fontSize = 12.sp)
+                            Text(if (overlayGranted) "Display permission: granted" else "Display permission: not granted", color = if (overlayGranted) mint else Color(0xFFFFD89A), fontSize = 12.sp)
+                            if (!overlayGranted) OutlinedButton(onClick = { requestOverlayPermission() }) { Text("Grant display permission") }
+                            Text(if (monitoring) "Background monitoring: running" else "Background monitoring: off — enable it in the overview", color = ink.copy(alpha = .85f), fontSize = 12.sp)
+                        }
+                    }
                     Text("Wallpaper", fontWeight = FontWeight.Bold)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(onClick = { picker.launch("image/*") }) { Text("Choose image") }
@@ -301,6 +333,9 @@ private fun App(openCharging: Boolean, foreground: Boolean, onLaunchConsumed: ()
                     }
                     Button(onClick = { dashboard = !dashboard; fromNotification = false }, modifier = Modifier.fillMaxWidth()) { Text(if (dashboard) "Return to overview" else "Open charging dashboard") }
                     if (!dashboard) {
+                        OutlinedButton(onClick = { settings = true }, modifier = Modifier.fillMaxWidth()) {
+                            Text(if (autoLockScreen && overlayGranted) "Automatic charging screen: enabled" else "Set up automatic charging screen")
+                        }
                         OutlinedButton(onClick = {
                             val service = Intent(context, ChargingMonitorService::class.java)
                             if (monitoring) context.stopService(service) else {
@@ -324,6 +359,7 @@ private fun App(openCharging: Boolean, foreground: Boolean, onLaunchConsumed: ()
                 }
             }
         }
+        }
     }
 }
 
@@ -334,7 +370,7 @@ private fun App(openCharging: Boolean, foreground: Boolean, onLaunchConsumed: ()
 }
 
 @Suppress("DEPRECATION")
-private fun displayInfo(context: Context): String {
+internal fun displayInfo(context: Context): String {
     val metrics = android.util.DisplayMetrics()
     (context as Activity).windowManager.defaultDisplay.getRealMetrics(metrics)
     val widthIn = if (metrics.xdpi > 0) metrics.widthPixels / metrics.xdpi else 0f
@@ -343,7 +379,7 @@ private fun displayInfo(context: Context): String {
     return "${metrics.widthPixels} × ${metrics.heightPixels} px\n${metrics.densityDpi} dpi$diagonal\nPhysical size is approximate"
 }
 
-private fun decodeWallpaper(file: File): android.graphics.Bitmap? {
+internal fun decodeWallpaper(file: File): android.graphics.Bitmap? {
     if (!file.isFile) return null
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeFile(file.absolutePath, bounds)
