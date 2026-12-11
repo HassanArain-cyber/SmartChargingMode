@@ -20,3 +20,14 @@ internal data class TemperatureRange(val low: Float?, val high: Float?) {
         return TemperatureRange(low?.let { minOf(it, value) } ?: value, high?.let { maxOf(it, value) } ?: value)
     }
 }
+
+internal data class CurrentReading(val amps: Double?, val average: Boolean = false)
+
+// Some OEMs report zero for unsupported current properties despite an active battery.
+internal fun chooseCurrent(now: Int, average: Int, active: Boolean): CurrentReading {
+    val instant = batteryAmps(now)
+    if (instant != null && (!active || instant != 0.0)) return CurrentReading(instant)
+    val fallback = batteryAmps(average)
+    if (fallback != null && (!active || fallback != 0.0)) return CurrentReading(fallback, true)
+    return CurrentReading(null)
+}
