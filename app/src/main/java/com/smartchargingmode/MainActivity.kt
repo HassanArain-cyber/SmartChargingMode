@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -36,7 +37,6 @@ import androidx.core.content.ContextCompat
 import kotlinx.coroutines.delay
 import java.io.File
 import java.util.Locale
-import kotlin.math.abs
 import kotlin.math.sqrt
 
 private val ink = Color(0xFFEAF2FF)
@@ -59,8 +59,8 @@ private fun readBattery(context: Context): Reading {
     val mv = i.getIntExtra(BatteryManager.EXTRA_VOLTAGE, -1)
     val bm = context.getSystemService(BatteryManager::class.java)
     val microamps = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
-    // Android reports microamps; zero is ambiguous on some devices, so don't invent a measurement.
-    val amps = microamps.takeIf { it != Int.MIN_VALUE && it != 0 }?.div(1_000_000.0)
+    // Android reports microamps; Int.MIN_VALUE indicates an unsupported property for modern target SDKs.
+    val amps = batteryAmps(microamps)
     val status = when (i.getIntExtra(BatteryManager.EXTRA_STATUS, -1)) {
         BatteryManager.BATTERY_STATUS_CHARGING -> "Charging"
         BatteryManager.BATTERY_STATUS_DISCHARGING -> "Discharging"
@@ -68,8 +68,8 @@ private fun readBattery(context: Context): Reading {
         BatteryManager.BATTERY_STATUS_NOT_CHARGING -> "Not charging"
         else -> "Unknown"
     }
-    return Reading(if (level >= 0 && scale > 0) level * 100 / scale else null, temp,
-        mv.takeIf { it > 0 }?.div(1000.0), amps, status, i.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0)
+    return Reading(batteryPercent(level, scale), temp,
+        batteryVolts(mv), amps, status, i.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0)
 }
 
 class MainActivity : ComponentActivity() {
@@ -80,7 +80,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         launchDashboard = intent.getBooleanExtra("charging_dashboard", false)
-        setContent { App(launchDashboard, foreground, onLaunchConsumed = { launchDashboard = false }, onExit = { finish() }) }
+        setContent { App(launchDashboard, foreground, onLaunchConsumed = { launchDashboard = false; intent.removeExtra("charging_dashboard") }, onExit = { finish() }) }
     }
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
@@ -100,15 +100,20 @@ private fun App(openCharging: Boolean, foreground: Boolean, onLaunchConsumed: ()
     var dashboard by remember { mutableStateOf(false) }
     var fromNotification by remember { mutableStateOf(false) }
     var settings by remember { mutableStateOf(false) }
+    val monitoring by ChargingMonitorService.running
+    BackHandler(enabled = settings || dashboard) {
+        if (settings) settings = false else { dashboard = false; fromNotification = false }
+    }
     var bg by remember { mutableIntStateOf(prefs.getInt("bg", 0).coerceIn(0, backgrounds.lastIndex)) }
     var fg by remember { mutableIntStateOf(prefs.getInt("fg", 0).coerceIn(0, foregrounds.lastIndex)) }
     var size by remember { mutableFloatStateOf(prefs.getFloat("size", 1f).coerceIn(.8f, 1.4f)) }
+    var batterySize by remember { mutableFloatStateOf(prefs.getFloat("batterySize", 1f).coerceIn(.65f, 1.4f)) }
     var duration by remember { mutableIntStateOf(prefs.getInt("duration", 30)) }
     var order by remember { mutableStateOf(prefs.getString("order", null)?.split('|')?.takeIf { it.size == widgets.size && it.toSet() == widgets.toSet() } ?: widgets) }
     var visible by remember { mutableStateOf(widgets.associateWith { prefs.getBoolean("show_$it", true) }) }
     var wallpaperVersion by remember { mutableIntStateOf(0) }
     val imageFile = remember { File(context.filesDir, "wallpaper") }
-    val image = remember(wallpaperVersion) { BitmapFactory.decodeFile(imageFile.absolutePath)?.asImageBitmap() }
+    val image = remember(wallpaperVersion) { decodeWallpaper(imageFile)?.asImageBitmap() }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) {
             try {
@@ -122,36 +127,41 @@ private fun App(openCharging: Boolean, foreground: Boolean, onLaunchConsumed: ()
         }
     }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
-    LaunchedEffect(Unit) {
-        if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
-            permission.launch(Manifest.permission.POST_NOTIFICATIONS)
+    LaunchedEffect(foreground) {
+        if (!foreground) return@LaunchedEffect
         while (true) {
             val next = readBattery(context)
             reading = next
-            next.temp?.let { t ->
-                val lo = minimum?.let { minOf(it, t) } ?: t
-                val hi = maximum?.let { maxOf(it, t) } ?: t
-                if (lo != minimum || hi != maximum) {
-                    minimum = lo; maximum = hi
-                    prefs.edit().putFloat("min", lo).putFloat("max", hi).apply()
-                }
-            }
+            val old = TemperatureRange(
+                if (prefs.contains("min")) prefs.getFloat("min", 0f) else null,
+                if (prefs.contains("max")) prefs.getFloat("max", 0f) else null
+            )
+            val range = old.record(next.temp)
+            minimum = range.low; maximum = range.high
+            if (range != old) prefs.edit().putFloat("min", range.low!!).putFloat("max", range.high!!).apply()
             delay(1000)
         }
     }
     LaunchedEffect(openCharging) {
-        if (openCharging) { dashboard = true; fromNotification = true; settings = false; onLaunchConsumed() }
-    }
-    // This request is scoped to a visible charging dashboard, and is always cleared on disposal.
-    DisposableEffect(dashboard, reading.plugged, duration) {
-        if (dashboard && reading.plugged) activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        onDispose { activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
-    }
-    LaunchedEffect(dashboard, reading.plugged, duration) {
-        if (dashboard && reading.plugged && duration > 0) {
-            delay(duration * 1000L)
-            activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (openCharging) {
+            reading = readBattery(context)
+            if (reading.plugged) { dashboard = true; fromNotification = true; settings = false }
+            onLaunchConsumed()
         }
+    }
+    // The timer belongs to this dashboard session; backgrounding never extends the deadline.
+    var awakeRequested by remember { mutableStateOf(false) }
+    LaunchedEffect(dashboard, reading.plugged, duration) {
+        awakeRequested = dashboard && reading.plugged
+        if (awakeRequested && duration > 0) {
+            delay(duration * 1000L)
+            awakeRequested = false
+        }
+    }
+    DisposableEffect(foreground, dashboard, reading.plugged, awakeRequested, settings) {
+        if (foreground && dashboard && reading.plugged && awakeRequested && !settings)
+            activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        onDispose { activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
     }
     var wasPlugged by remember { mutableStateOf(reading.plugged) }
     LaunchedEffect(reading.plugged) {
@@ -188,8 +198,10 @@ private fun App(openCharging: Boolean, foreground: Boolean, onLaunchConsumed: ()
                     Row { backgrounds.forEachIndexed { index, c -> ColorChoice(Color(c), index == bg) { bg = index; prefs.edit().putInt("bg", index).apply() } } }
                     Text("Text color", fontWeight = FontWeight.Bold)
                     Row { foregrounds.forEachIndexed { index, c -> ColorChoice(Color(c), index == fg) { fg = index; prefs.edit().putInt("fg", index).apply() } } }
-                    Text("Text and battery size: ${format(size.toDouble(), 1)}×", fontWeight = FontWeight.Bold)
+                    Text("Widget text size: ${format(size.toDouble(), 1)}×", fontWeight = FontWeight.Bold)
                     Slider(value = size, onValueChange = { size = it; prefs.edit().putFloat("size", it).apply() }, valueRange = .8f..1.4f)
+                    Text("Battery percentage size", fontWeight = FontWeight.Bold)
+                    Slider(value = batterySize, onValueChange = { batterySize = it; prefs.edit().putFloat("batterySize", it).apply() }, valueRange = .65f..1.4f)
                     Text("Keep screen awake while charging", fontWeight = FontWeight.Bold)
                     durations.forEach { (label, seconds) ->
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -207,22 +219,22 @@ private fun App(openCharging: Boolean, foreground: Boolean, onLaunchConsumed: ()
                         }
                     }
                     OutlinedButton(onClick = { minimum = null; maximum = null; prefs.edit().remove("min").remove("max").apply() }) { Text("Reset temperature history") }
-                    Text("History is recorded while the app is open. Reset starts a new history.", color = ink.copy(alpha = .65f), fontSize = 12.sp)
+                    Text("History is recorded while this app is open or background monitoring is running. Reset starts a new history.", color = ink.copy(alpha = .65f), fontSize = 12.sp)
                 } else {
                     Spacer(Modifier.height(8.dp))
                     Surface(color = if (dashboard) Color.Black.copy(alpha = .30f) else panel, shape = RoundedCornerShape(28.dp), modifier = Modifier.fillMaxWidth()) {
                         Column(Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                             Text(reading.status.uppercase(), color = mint, fontSize = 12.sp, letterSpacing = 2.sp)
-                            Text(reading.percent?.let { "$it%" } ?: "—", color = textColor, fontSize = (72 * if (dashboard) size else 1f).sp, fontWeight = FontWeight.Light)
+                            Text(reading.percent?.let { "$it%" } ?: "—", color = textColor, fontSize = (72 * if (dashboard) batterySize else 1f).sp, fontWeight = FontWeight.Light)
                             Text(if (reading.plugged) "Connected to power" else "On battery", color = textColor.copy(alpha = .75f))
                         }
                     }
-                    order.filter { visible[it] == true }.forEach { name ->
+                    (if (dashboard) order.filter { visible[it] == true } else widgets).forEach { name ->
                         val value = when (name) {
                             "Temperature" -> "${reading.temp?.let { format(it.toDouble()) + " °C" } ?: "Unavailable"}\nLow ${minimum?.let { format(it.toDouble()) + " °C" } ?: "—"}  ·  High ${maximum?.let { format(it.toDouble()) + " °C" } ?: "—"}"
                             "Voltage" -> reading.voltage?.let { "${format(it, 2)} V" } ?: "Unavailable"
                             "Current" -> reading.current?.let { "${format(it * 1000, 0)} mA" } ?: "Unavailable"
-                            "Estimated power" -> if (reading.current != null && reading.voltage != null) "${format(abs(reading.current!!) * reading.voltage!!, 2)} W · battery-side estimate" else "Unavailable"
+                            "Estimated power" -> batteryWatts(reading.voltage, reading.current)?.let { "${format(it, 2)} W · battery-side estimate" } ?: "Unavailable"
                             "Status" -> reading.status
                             else -> displayInfo(context)
                         }
@@ -235,6 +247,25 @@ private fun App(openCharging: Boolean, foreground: Boolean, onLaunchConsumed: ()
                         }
                     }
                     Button(onClick = { dashboard = !dashboard; fromNotification = false }, modifier = Modifier.fillMaxWidth()) { Text(if (dashboard) "Return to overview" else "Open charging dashboard") }
+                    if (!dashboard) {
+                        OutlinedButton(onClick = {
+                            val service = Intent(context, ChargingMonitorService::class.java)
+                            if (monitoring) context.stopService(service) else {
+                                if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+                                    permission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                try {
+                                    ContextCompat.startForegroundService(context, service)
+                                } catch (_: IllegalStateException) {
+                                    android.widget.Toast.makeText(context, "Open the app and try enabling monitoring again", android.widget.Toast.LENGTH_SHORT).show()
+                                } catch (_: SecurityException) {
+                                    android.widget.Toast.makeText(context, "Background monitoring is unavailable", android.widget.Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        }, modifier = Modifier.fillMaxWidth()) {
+                            Text(if (monitoring) "Stop background monitoring" else "Enable background monitoring")
+                        }
+                        Text(if (monitoring) "Monitoring is active until stopped. Allow notifications for charging alerts." else "Optional: monitor temperature and charger connections when the app is closed. Uses an ongoing notification.", color = ink.copy(alpha = .7f), fontSize = 12.sp)
+                    }
                     Text("Power is an estimate at the battery, not USB input. Measurements depend on your device.", color = textColor.copy(alpha = .65f), fontSize = 12.sp)
                 }
             }
@@ -256,4 +287,14 @@ private fun displayInfo(context: Context): String {
     val heightIn = if (metrics.ydpi > 0) metrics.heightPixels / metrics.ydpi else 0f
     val diagonal = if (widthIn > 0 && heightIn > 0) " · ~${format(sqrt((widthIn * widthIn + heightIn * heightIn).toDouble()))} in diagonal" else ""
     return "${metrics.widthPixels} × ${metrics.heightPixels} px\n${metrics.densityDpi} dpi$diagonal\nPhysical size is approximate"
+}
+
+private fun decodeWallpaper(file: File): android.graphics.Bitmap? {
+    if (!file.isFile) return null
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(file.absolutePath, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    var sample = 1
+    while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 2400) sample *= 2
+    return BitmapFactory.decodeFile(file.absolutePath, BitmapFactory.Options().apply { inSampleSize = sample })
 }
